@@ -2,6 +2,7 @@ use anyhow::Context as _;
 
 mod actions;
 mod agent;
+#[cfg_attr(unix, path = "daemon_unix.rs")]
 mod daemon;
 mod debugger;
 mod notifications;
@@ -74,6 +75,11 @@ fn real_main() -> anyhow::Result<()> {
 
     let startup_ack =
         daemon::daemonize(no_daemonize).context("failed to daemonize")?;
+
+    #[cfg(windows)]
+    if let Err(e) = rbw::windows::allow_locked_memory() {
+        log::warn!("failed to raise the locked memory limit: {e}");
+    }
 
     if let Err(e) = debugger::disable_tracing() {
         log::warn!("{e}");

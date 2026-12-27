@@ -1,3 +1,7 @@
+> This is a fork of [doy/rbw](https://github.com/doy/rbw) that runs on Windows, on the `windows` branch. It has extra commands for
+> whole-vault work and is what [Vault Desktop](https://github.com/biker2000on/vault-desktop) uses. See [WINDOWS.md](WINDOWS.md).
+> It is not affiliated with rbw or Bitwarden. For anything but Windows, use the original.
+
 # rbw
 
 This is an unofficial command line client for

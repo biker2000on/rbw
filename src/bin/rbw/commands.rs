@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, io::Write as _, os::unix::ffi::OsStrExt as _};
+use std::{fmt::Write as _, io::Write as _};
 
 use anyhow::Context as _;
 
@@ -1954,7 +1954,7 @@ pub fn stop_agent() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ensure_agent() -> anyhow::Result<()> {
+pub fn ensure_agent() -> anyhow::Result<()> {
     check_config()?;
     if matches!(check_agent_version(), Ok(())) {
         return Ok(());
@@ -1966,9 +1966,20 @@ fn ensure_agent() -> anyhow::Result<()> {
 
 fn run_agent() -> anyhow::Result<()> {
     let agent_path = std::env::var_os("RBW_AGENT");
+    // Prefer the agent installed beside this program over whatever is on the path.
+    #[cfg(windows)]
+    let agent_path = agent_path.or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("rbw-agent.exe"))
+            .filter(|p| p.is_file())
+            .map(Into::into)
+    });
     let agent_path = agent_path
         .as_deref()
-        .unwrap_or_else(|| std::ffi::OsStr::from_bytes(b"rbw-agent"));
+        .unwrap_or_else(|| std::ffi::OsStr::new("rbw-agent"));
+    #[cfg(windows)]
+    rbw::windows::keep_stdio_private();
     let status = std::process::Command::new(agent_path)
         .status()
         .context("failed to run rbw-agent")?;
@@ -2004,6 +2015,25 @@ fn check_agent_version() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Other commands may be using the agent, so one failed answer is no reason to stop it.
+#[cfg(windows)]
+fn version_or_quit() -> anyhow::Result<u32> {
+    let mut last = crate::actions::version();
+    for _ in 0..5 {
+        if last.is_ok()
+            || rbw::windows::connect().is_err_and(|e| {
+                e.kind() == std::io::ErrorKind::NotFound
+            })
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        last = crate::actions::version();
+    }
+    last
+}
+
+#[cfg(unix)]
 fn version_or_quit() -> anyhow::Result<u32> {
     crate::actions::version().inspect_err(|_| {
         let _ = crate::actions::quit();
@@ -2647,7 +2677,7 @@ fn parse_editor(contents: &str) -> (Option<String>, Option<String>) {
     (password, notes)
 }
 
-fn load_db() -> anyhow::Result<rbw::db::Db> {
+pub fn load_db() -> anyhow::Result<rbw::db::Db> {
     let config = rbw::config::Config::load()?;
     config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),
@@ -2658,7 +2688,7 @@ fn load_db() -> anyhow::Result<rbw::db::Db> {
     )
 }
 
-fn save_db(db: &rbw::db::Db) -> anyhow::Result<()> {
+pub fn save_db(db: &rbw::db::Db) -> anyhow::Result<()> {
     let config = rbw::config::Config::load()?;
     config.email.as_ref().map_or_else(
         || Err(anyhow::anyhow!("failed to find email address in config")),

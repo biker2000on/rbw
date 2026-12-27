@@ -16,7 +16,7 @@ pub fn edit(contents: &str, help: &str) -> Result<String> {
     let mut var = "VISUAL";
     let editor = std::env::var_os(var).unwrap_or_else(|| {
         var = "EDITOR";
-        std::env::var_os(var).unwrap_or_else(|| "/usr/bin/vim".into())
+        std::env::var_os(var).unwrap_or_else(|| if cfg!(windows) { "notepad.exe" } else { "/usr/bin/vim" }.into())
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -26,7 +26,7 @@ pub fn edit(contents: &str, help: &str) -> Result<String> {
     fh.write_all(help.as_bytes()).unwrap();
     drop(fh);
 
-    let (cmd, args) = if contains_shell_metacharacters(&editor) {
+    let (cmd, args) = if cfg!(unix) && contains_shell_metacharacters(&editor) {
         let mut cmdline = std::ffi::OsString::new();
         cmdline.extend([
             editor.as_ref(),

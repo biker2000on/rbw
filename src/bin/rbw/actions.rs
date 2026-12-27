@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::{io::Read as _, os::unix::ffi::OsStringExt as _};
 
 use anyhow::Context as _;
@@ -52,6 +53,32 @@ pub fn lock() -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::Lock)
 }
 
+#[cfg(windows)]
+pub fn quit() -> anyhow::Result<()> {
+    let running = || match crate::sock::Sock::connect() {
+        Ok(sock) => Ok(Some(sock)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let Some(mut sock) = running()? else {
+        return Ok(());
+    };
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::Quit,
+    ))?;
+    drop(sock);
+    for _ in 0..500 {
+        // while the agent is going away the pipe can also refuse us
+        if matches!(running(), Ok(None)) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    anyhow::bail!("the agent did not stop")
+}
+
+#[cfg(unix)]
 pub fn quit() -> anyhow::Result<()> {
     match crate::sock::Sock::connect() {
         Ok(mut sock) => {
@@ -102,6 +129,76 @@ pub fn decrypt(
             Err(anyhow::anyhow!("failed to decrypt: {error}"))
         }
         _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+pub fn decrypt_many(
+    groups: Vec<rbw::protocol::Group>,
+) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::DecryptMany { groups },
+    ))?;
+    match sock.recv()? {
+        rbw::protocol::Response::DecryptMany { groups } => Ok(groups),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("{error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message")),
+    }
+}
+
+fn encrypted(
+    action: rbw::protocol::Action,
+) -> anyhow::Result<Vec<Vec<String>>> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(get_environment(), action))?;
+    match sock.recv()? {
+        rbw::protocol::Response::EncryptMany { groups } => Ok(groups),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("{error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message")),
+    }
+}
+
+pub fn encrypt_many(
+    group: rbw::protocol::Group,
+) -> anyhow::Result<Vec<String>> {
+    encrypted(rbw::protocol::Action::EncryptMany {
+        groups: vec![group],
+    })?
+    .pop()
+    .context("the agent returned nothing")
+}
+
+pub fn rewrap(
+    group: rbw::protocol::Group,
+    to_org: &str,
+) -> anyhow::Result<Vec<String>> {
+    encrypted(rbw::protocol::Action::Rewrap {
+        group,
+        to_org: to_org.to_string(),
+    })?
+    .pop()
+    .context("the agent returned nothing")
+}
+
+pub fn open(
+    open: rbw::protocol::Open,
+) -> anyhow::Result<Option<String>> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::Open(open),
+    ))?;
+    match sock.recv()? {
+        rbw::protocol::Response::Open { need } => Ok(need),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("{error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message")),
     }
 }
 
@@ -178,6 +275,7 @@ fn connect() -> anyhow::Result<crate::sock::Sock> {
     })
 }
 
+#[cfg(unix)]
 fn wait_for_exit(pid: rustix::process::Pid) {
     loop {
         if rustix::process::test_kill_process(pid).is_err() {
@@ -188,6 +286,9 @@ fn wait_for_exit(pid: rustix::process::Pid) {
 }
 
 fn get_environment() -> rbw::protocol::Environment {
+    #[cfg(windows)]
+    let tty = None;
+    #[cfg(unix)]
     let tty = std::env::var_os("RBW_TTY").or_else(|| {
         rustix::termios::ttyname(std::io::stdin(), vec![])
             .ok()

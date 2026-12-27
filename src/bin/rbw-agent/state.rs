@@ -77,6 +77,7 @@ impl State {
     pub fn set_master_password_reprompt(
         &mut self,
         entries: &[rbw::db::Entry],
+        raw: Option<&serde_json::value::RawValue>,
     ) {
         self.master_password_reprompt.clear();
 
@@ -122,6 +123,18 @@ impl State {
             for field in &entry.fields {
                 if field.ty == Some(rbw::api::FieldType::Hidden) {
                     insert(field.value.as_deref());
+                }
+            }
+        }
+
+        // the raw copy also holds the trash and older passwords
+        let raw: serde_json::Value = raw
+            .and_then(|r| serde_json::from_str(r.get()).ok())
+            .unwrap_or_default();
+        for item in raw["items"].as_array().into_iter().flatten() {
+            if item["reprompt"].as_u64().unwrap_or(0) != 0 {
+                for v in rbw::vault::secrets(&mut item.clone()) {
+                    insert(v.as_str());
                 }
             }
         }

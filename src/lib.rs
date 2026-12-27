@@ -14,4 +14,7 @@ pub mod pinentry;
 mod prelude;
 pub mod protocol;
 pub mod pwgen;
+pub mod vault;
 pub mod wordlist;
+#[cfg(windows)]
+pub mod windows;

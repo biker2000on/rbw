@@ -6,6 +6,7 @@ use clap::{CommandFactory as _, Parser as _};
 mod actions;
 mod commands;
 mod sock;
+mod vault;
 
 #[derive(Debug, clap::Args)]
 struct FindArgs {
@@ -17,6 +18,18 @@ struct FindArgs {
     folder: Option<String>,
     #[arg(short, long, help = "Ignore case")]
     ignorecase: bool,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Folder {
+    #[command(about = "Create a folder")]
+    Add { path: String },
+    #[command(about = "Rename or move a folder and everything inside it")]
+    Rename { from: String, to: String },
+    #[command(
+        about = "Remove a folder and those inside it, keeping their items"
+    )]
+    Remove { path: String },
 }
 
 #[derive(Debug, clap::Parser)]
@@ -223,6 +236,51 @@ enum Opt {
         find_args: FindArgs,
     },
 
+    #[command(about = "List folders and how many items each has")]
+    Folders,
+
+    #[command(about = "Create, rename or remove a folder")]
+    Folder {
+        #[command(subcommand)]
+        folder: Folder,
+    },
+
+    #[command(about = "List organization collections")]
+    Collections,
+
+    #[command(
+        name = "move",
+        visible_alias = "mv",
+        about = "Move any number of items to a folder, creating it if needed"
+    )]
+    Move {
+        #[arg(help = "Folder path, or \"\" for no folder")]
+        to: String,
+        #[arg(help = "Names or ids of items")]
+        items: Vec<String>,
+        #[arg(long, help = "Also move everything in this folder")]
+        from: Option<String>,
+    },
+
+    #[command(about = "Print the whole decrypted vault as JSON")]
+    Vault,
+
+    #[command(
+        about = "Print whole items, given as a JSON list of ids on standard input"
+    )]
+    Export,
+
+    #[command(about = "Make the changes given as JSON on standard input")]
+    Apply,
+
+    #[command(
+        about = "Unlock with JSON on standard input instead of a prompt"
+    )]
+    Open,
+
+    #[command(name = "keep-open", about = "Restart the lock timer")]
+    KeepOpen,
+
     #[command(about = "Lock the password database")]
     Lock,
 
@@ -259,6 +317,15 @@ impl Opt {
             Self::Edit { .. } => "edit".to_string(),
             Self::Remove { .. } => "remove".to_string(),
             Self::History { .. } => "history".to_string(),
+            Self::Folders => "folders".to_string(),
+            Self::Folder { .. } => "folder".to_string(),
+            Self::Collections => "collections".to_string(),
+            Self::Move { .. } => "move".to_string(),
+            Self::Vault => "vault".to_string(),
+            Self::Export => "export".to_string(),
+            Self::Apply => "apply".to_string(),
+            Self::Open => "open".to_string(),
+            Self::KeepOpen => "keep-open".to_string(),
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
             Self::StopAgent => "stop-agent".to_string(),
@@ -448,6 +515,21 @@ fn main() {
             find_args.folder.as_deref(),
             find_args.ignorecase,
         ),
+        Opt::Folders => vault::folders(),
+        Opt::Folder { folder } => match folder {
+            Folder::Add { path } => vault::folder_add(&path),
+            Folder::Rename { from, to } => vault::folder_rename(&from, &to),
+            Folder::Remove { path } => vault::folder_remove(&path),
+        },
+        Opt::Collections => vault::collections(),
+        Opt::Move { to, items, from } => {
+            vault::move_items(&to, &items, from.as_deref())
+        }
+        Opt::Vault => vault::vault(),
+        Opt::Export => vault::export(),
+        Opt::Apply => vault::apply(),
+        Opt::Open => vault::open(),
+        Opt::KeepOpen => vault::keep_open(),
         Opt::Lock => commands::lock(),
         Opt::Purge => commands::purge(),
         Opt::StopAgent => commands::stop_agent(),

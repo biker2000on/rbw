@@ -1,4 +1,22 @@
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+#[cfg(unix)]
+fn os_to_bytes(s: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
+    s.as_bytes().into()
+}
+#[cfg(unix)]
+fn os_from_bytes(b: Vec<u8>) -> std::ffi::OsString {
+    std::ffi::OsString::from_vec(b)
+}
+#[cfg(windows)]
+fn os_to_bytes(s: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
+    s.to_string_lossy().into_owned().into_bytes().into()
+}
+#[cfg(windows)]
+fn os_from_bytes(b: Vec<u8>) -> std::ffi::OsString {
+    String::from_utf8_lossy(&b).into_owned().into()
+}
 
 pub const VERSION: u32 = {
     const fn unwrap(res: &Result<u32, std::num::ParseIntError>) -> u32 {
@@ -90,7 +108,7 @@ impl serde::Serialize for SerializableOsString {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&crate::base64::encode(self.0.as_bytes()))
+        serializer.serialize_str(&crate::base64::encode(os_to_bytes(&self.0)))
     }
 }
 
@@ -115,7 +133,7 @@ impl<'de> serde::Deserialize<'de> for SerializableOsString {
             where
                 E: serde::de::Error,
             {
-                Ok(SerializableOsString(std::ffi::OsString::from_vec(
+                Ok(SerializableOsString(os_from_bytes(
                     crate::base64::decode(s).map_err(|_| {
                         E::invalid_value(serde::de::Unexpected::Str(s), &self)
                     })?,
@@ -165,6 +183,31 @@ impl Environment {
     }
 }
 
+/// Values that share an owner and an item key.
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct Group {
+    pub entry_key: Option<String>,
+    pub org_id: Option<String>,
+    pub values: Vec<String>,
+}
+
+/// Unlocks without a prompt. When a code is needed the caller asks again with it filled in.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Open {
+    pub password: zeroize::Zeroizing<String>,
+    /// Two-step login code, and the method it belongs to.
+    pub code: Option<String>,
+    pub method: Option<u8>,
+    /// Code emailed when the server has not seen this device before.
+    pub device_code: Option<String>,
+}
+
+impl std::fmt::Debug for Open {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Open")
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum Action {
@@ -178,6 +221,19 @@ pub enum Action {
         cipherstring: String,
         entry_key: Option<String>,
         org_id: Option<String>,
+    },
+    DecryptMany {
+        groups: Vec<Group>,
+    },
+    Open(Open),
+    /// Encrypts with the item's own key when it has one.
+    EncryptMany {
+        groups: Vec<Group>,
+    },
+    /// Encrypts the same contents for another owner, without the client seeing them.
+    Rewrap {
+        group: Group,
+        to_org: String,
     },
     Encrypt {
         plaintext: String,
@@ -196,6 +252,9 @@ pub enum Response {
     Ack,
     Error { error: String },
     Decrypt { plaintext: String },
+    DecryptMany { groups: Vec<Vec<Option<String>>> },
+    Open { need: Option<String> },
+    EncryptMany { groups: Vec<Vec<String>> },
     Encrypt { cipherstring: String },
     Version { version: u32 },
 }

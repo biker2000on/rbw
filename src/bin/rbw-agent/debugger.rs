@@ -49,7 +49,12 @@ pub fn disable_tracing() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub fn disable_tracing() -> anyhow::Result<()> {
+    rbw::windows::protect_process().map_err(|e| anyhow::anyhow!("failed to restrict access to the agent, its memory may be readable by other processes: {e}"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn disable_tracing() -> anyhow::Result<()> {
     Err(anyhow::anyhow!("failed to disable PTRACE_ATTACH, agent memory may be dumpable by other processes: unimplemented on this platform"))
 }

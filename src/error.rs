@@ -229,6 +229,12 @@ pub enum Error {
     #[error("cipherstring type {ty} too old\n\nPlease rotate your account encryption key (https://bitwarden.com/help/article/account-encryption-key/) and try again.")]
     TooOldCipherStringType { ty: String },
 
+    #[error("this device has to be verified with the code that was emailed")]
+    DeviceVerificationRequired,
+
+    #[error("{message}")]
+    Refused { message: String },
+
     #[error("two factor required")]
     TwoFactorRequired {
         providers: Vec<crate::api::TwoFactorProviderType>,

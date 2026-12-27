@@ -302,6 +302,8 @@ struct ConnectTokenReq {
     two_factor_token: Option<String>,
     #[serde(rename = "twoFactorProvider")]
     two_factor_provider: Option<u32>,
+    #[serde(rename = "newDeviceOtp", skip_serializing_if = "Option::is_none")]
+    new_device_otp: Option<String>,
     #[serde(flatten)]
     auth: ConnectTokenAuth,
 }
@@ -404,8 +406,9 @@ struct SyncResCipher {
     folder_id: Option<String>,
     #[serde(rename = "OrganizationId", alias = "organizationId")]
     organization_id: Option<String>,
+    // missing when the server only sends part of an item
     #[serde(rename = "Name", alias = "name")]
-    name: String,
+    name: Option<String>,
     #[serde(rename = "Login", alias = "login")]
     login: Option<CipherLogin>,
     #[serde(rename = "Card", alias = "card")]
@@ -438,6 +441,7 @@ impl SyncResCipher {
         if self.deleted_date.is_some() {
             return None;
         }
+        let name = self.name.clone()?;
         let history =
             self.password_history
                 .as_ref()
@@ -544,7 +548,7 @@ impl SyncResCipher {
             org_id: self.organization_id.clone(),
             folder,
             folder_id: folder_id.map(std::string::ToString::to_string),
-            name: self.name.clone(),
+            name,
             data,
             fields,
             notes: self.notes.clone(),
@@ -824,6 +828,43 @@ pub struct Client {
     client_cert_path: Option<std::path::PathBuf>,
 }
 
+/// Waits when the server says there were too many requests. It refuses those before doing anything, so sending them
+/// again can't do the same thing twice.
+struct Pace {
+    tries: u32,
+    left: std::time::Duration,
+}
+impl Pace {
+    /// Gives up once it has waited this many seconds for one request.
+    fn new(most: u64) -> Self {
+        Self {
+            tries: 0,
+            left: std::time::Duration::from_secs(most),
+        }
+    }
+    /// How long to wait before trying again, or nothing when this answer is final.
+    fn wait(
+        &mut self,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Option<std::time::Duration> {
+        if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return None;
+        }
+        let asked = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .unwrap_or(1);
+        // longer each time, in case the wait it names is not enough
+        let wait = std::time::Duration::from_millis(
+            asked.saturating_mul(1000).saturating_add(250 << self.tries.min(6)),
+        );
+        self.left = self.left.checked_sub(wait)?;
+        self.tries += 1;
+        Some(wait)
+    }
+}
+
 impl Client {
     pub fn new(
         base_url: &str,
@@ -943,6 +984,7 @@ impl Client {
             device_push_token: String::new(),
             two_factor_token: None,
             two_factor_provider: None,
+            new_device_otp: None,
         };
         let client = self.reqwest_client().await?;
         let res = client
@@ -979,6 +1021,7 @@ impl Client {
         password_hash: &crate::locked::PasswordHash,
         two_factor_token: Option<&str>,
         two_factor_provider: Option<TwoFactorProviderType>,
+        new_device_otp: Option<&str>,
     ) -> Result<(String, String, String)> {
         let connect_req = match sso_id {
             Some(sso_id) => {
@@ -1002,6 +1045,7 @@ impl Client {
                         .map(std::string::ToString::to_string),
                     two_factor_provider: two_factor_provider
                         .map(|ty| ty as u32),
+                    new_device_otp: None,
                 }
             }
             None => ConnectTokenReq {
@@ -1020,6 +1064,7 @@ impl Client {
                 two_factor_token: two_factor_token
                     .map(std::string::ToString::to_string),
                 two_factor_provider: two_factor_provider.map(|ty| ty as u32),
+                new_device_otp: new_device_otp.map(ToString::to_string),
             },
         };
 
@@ -1153,19 +1198,38 @@ impl Client {
         String,
         std::collections::HashMap<String, String>,
         Vec<crate::db::Entry>,
+        Box<serde_json::value::RawValue>,
     )> {
         let client = self.reqwest_client().await?;
-        let res = client
-            .get(self.api_url("/sync"))
-            .header("Authorization", format!("Bearer {access_token}"))
-            // This is necessary for vaultwarden to include the ssh keys in the response
-            .header("Bitwarden-Client-Version", "2024.12.0")
-            .send()
-            .await
-            .map_err(|source| Error::Reqwest { source })?;
+        let mut pace = Pace::new(45);
+        let res = loop {
+            let res = client
+                .get(self.api_url("/sync"))
+                .header("Authorization", format!("Bearer {access_token}"))
+                // This is necessary for vaultwarden to include the ssh keys in the response
+                .header("Bitwarden-Client-Version", "2024.12.0")
+                .send()
+                .await
+                .map_err(|source| Error::Reqwest { source })?;
+            match pace.wait(res.status(), res.headers()) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => break res,
+            }
+        };
         match res.status() {
             reqwest::StatusCode::OK => {
-                let sync_res: SyncRes = res.json_with_path().await?;
+                let body = res
+                    .text()
+                    .await
+                    .map_err(|source| Error::Reqwest { source })?;
+                let raw = serde_json::from_str(&body)
+                    .and_then(|v| {
+                        serde_json::value::to_raw_value(&crate::vault::keep(&v))
+                    })
+                    .map_err(|e| Error::Refused {
+                        message: format!("failed to read the vault: {e}"),
+                    })?;
+                let sync_res: SyncRes = body.json_with_path()?;
                 let folders = sync_res.folders.clone();
                 let ciphers = sync_res
                     .ciphers
@@ -1183,6 +1247,7 @@ impl Client {
                     sync_res.profile.private_key,
                     org_keys,
                     ciphers,
+                    raw,
                 ))
             }
             reqwest::StatusCode::UNAUTHORIZED => {
@@ -1513,6 +1578,58 @@ impl Client {
         }
     }
 
+    pub fn call(
+        &self,
+        access_token: &str,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let method = method.parse().map_err(|_| Error::Refused {
+            message: format!("bad method {method}"),
+        })?;
+        let mut req = reqwest::blocking::Client::new()
+            .request(method, self.api_url(path))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Bitwarden-Client-Name", BITWARDEN_CLIENT)
+            // without this the server refuses to save items that hold a passkey
+            .header("Bitwarden-Client-Version", "2024.12.0")
+            .header("Device-Type", DEVICE_TYPE.to_string());
+        if !body.is_null() {
+            req = req.json(body);
+        }
+        let mut pace = Pace::new(120);
+        let res = loop {
+            let again = req.try_clone();
+            let res = req.send().map_err(|source| Error::Reqwest { source })?;
+            let (Some(again), Some(wait)) =
+                (again, pace.wait(res.status(), res.headers()))
+            else {
+                break res;
+            };
+            std::thread::sleep(wait);
+            req = again;
+        };
+        let status = res.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Error::RequestUnauthorized);
+        }
+        let text = res.text().map_err(|source| Error::Reqwest { source })?;
+        let json: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_default();
+        if status.is_success() {
+            return Ok(json);
+        }
+        Err(json["message"].as_str().map_or(
+            Error::RequestFailed {
+                status: status.as_u16(),
+            },
+            |m| Error::Refused {
+                message: format!("the server refused: {m}"),
+            },
+        ))
+    }
+
     pub fn create_folder(
         &self,
         access_token: &str,
@@ -1737,6 +1854,17 @@ fn classify_login_error(error_res: &ConnectErrorRes, code: u16) -> Error {
         },
         "invalid_client" => {
             return Error::IncorrectApiKey;
+        }
+        "device_error" => {
+            if let Some(m) = error_res.error_model.as_ref() {
+                return if m.message == "new device verification required" {
+                    Error::DeviceVerificationRequired
+                } else {
+                    Error::Refused {
+                        message: m.message.clone(),
+                    }
+                };
+            }
         }
         "" => {
             // bitwarden_rs returns an empty error and error_description for

@@ -22,10 +22,10 @@ impl Agent {
 
     pub async fn run(
         self,
-        listener: tokio::net::UnixListener,
+        listener: crate::sock::Conns,
     ) -> anyhow::Result<()> {
         pub enum Event {
-            Request(std::io::Result<tokio::net::UnixStream>),
+            Request(std::io::Result<crate::sock::Conn>),
             Timeout(()),
             Sync(()),
         }
@@ -48,7 +48,7 @@ impl Agent {
             .boxed();
 
         let mut stream = futures_util::stream::select_all([
-            tokio_stream::wrappers::UnixListenerStream::new(listener)
+            listener
                 .map(Event::Request)
                 .boxed(),
             tokio_stream::wrappers::UnboundedReceiverStream::new(
@@ -74,13 +74,15 @@ impl Agent {
                         let res =
                             handle_request(&mut sock, state.clone()).await;
                         if let Err(e) = res {
-                            // unwrap is the only option here
-                            sock.send(&rbw::protocol::Response::Error {
-                                error: format!("{e:#}"),
-                            })
-                            .await
-                            .unwrap();
+                            // the client may already have gone away
+                            let _ = sock
+                                .send(&rbw::protocol::Response::Error {
+                                    error: format!("{e:#}"),
+                                })
+                                .await;
                         }
+                        #[cfg(windows)]
+                        sock.finish().await;
                     });
                 }
                 Event::Timeout(()) => {
@@ -112,6 +114,8 @@ async fn handle_request(
     let req = sock.recv().await?;
     let req = match req {
         Ok(msg) => msg,
+        // a client that only checked whether we are running
+        Err(error) if error.is_empty() => return Ok(()),
         Err(error) => {
             sock.send(&rbw::protocol::Response::Error { error }).await?;
             return Ok(());
@@ -160,6 +164,23 @@ async fn handle_request(
                 org_id.as_deref(),
             )
             .await?;
+            true
+        }
+        rbw::protocol::Action::DecryptMany { groups } => {
+            crate::actions::decrypt_many(sock, state.clone(), groups).await?;
+            true
+        }
+        rbw::protocol::Action::Open(open) => {
+            crate::actions::open(sock, state.clone(), open).await?;
+            true
+        }
+        rbw::protocol::Action::EncryptMany { groups } => {
+            crate::actions::encrypt_many(sock, state.clone(), groups).await?;
+            true
+        }
+        rbw::protocol::Action::Rewrap { group, to_org } => {
+            crate::actions::rewrap(sock, state.clone(), group, to_org)
+                .await?;
             true
         }
         rbw::protocol::Action::Encrypt { plaintext, org_id } => {

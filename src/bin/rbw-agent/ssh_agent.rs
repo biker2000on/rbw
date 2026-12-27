@@ -15,6 +15,13 @@ impl SshAgent {
         Self { state }
     }
 
+    // Not offered on Windows yet: it would need its own access-controlled pipe.
+    #[cfg(windows)]
+    pub async fn run(self) -> anyhow::Result<()> {
+        std::future::pending().await
+    }
+
+    #[cfg(unix)]
     pub async fn run(self) -> anyhow::Result<()> {
         let socket = rbw::dirs::ssh_agent_socket_file();
 

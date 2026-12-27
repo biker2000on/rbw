@@ -189,6 +189,15 @@ pub struct Db {
     pub protected_org_keys: std::collections::HashMap<String, String>,
 
     pub entries: Vec<Entry>,
+
+    /// See the `vault` module.
+    #[serde(default)]
+    pub raw: Option<Box<serde_json::value::RawValue>>,
+}
+
+/// A new copy is written beside the old one and then swapped in, so readers never see half a file.
+fn part_file(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_extension(format!("{}.part", uuid::Uuid::new_v4().simple()))
 }
 
 impl Db {
@@ -235,7 +244,6 @@ impl Db {
         Ok(slf)
     }
 
-    // XXX need to make this atomic
     pub fn save(&self, server: &str, email: &str) -> Result<()> {
         let file = crate::dirs::db_file(server, email);
         // unwrap is safe here because Self::filename is explicitly
@@ -246,10 +254,11 @@ impl Db {
                 file: file.clone(),
             },
         )?;
+        let part = part_file(&file);
         let mut fh =
-            std::fs::File::create(&file).map_err(|source| Error::SaveDb {
+            std::fs::File::create(&part).map_err(|source| Error::SaveDb {
                 source,
-                file: file.clone(),
+                file: part.clone(),
             })?;
         fh.write_all(
             serde_json::to_string(self)
@@ -259,11 +268,16 @@ impl Db {
                 })?
                 .as_bytes(),
         )
-        .map_err(|source| Error::SaveDb { source, file })?;
+        .map_err(|source| Error::SaveDb {
+            source,
+            file: part.clone(),
+        })?;
+        drop(fh);
+        std::fs::rename(part, &file)
+            .map_err(|source| Error::SaveDb { source, file })?;
         Ok(())
     }
 
-    // XXX need to make this atomic
     pub async fn save_async(&self, server: &str, email: &str) -> Result<()> {
         let file = crate::dirs::db_file(server, email);
         // unwrap is safe here because Self::filename is explicitly
@@ -274,11 +288,12 @@ impl Db {
                 source,
                 file: file.clone(),
             })?;
+        let part = part_file(&file);
         let mut fh =
-            tokio::fs::File::create(&file).await.map_err(|source| {
+            tokio::fs::File::create(&part).await.map_err(|source| {
                 Error::SaveDbAsync {
                     source,
-                    file: file.clone(),
+                    file: part.clone(),
                 }
             })?;
         fh.write_all(
@@ -290,7 +305,19 @@ impl Db {
                 .as_bytes(),
         )
         .await
-        .map_err(|source| Error::SaveDbAsync { source, file })?;
+        .map_err(|source| Error::SaveDbAsync {
+            source,
+            file: part.clone(),
+        })?;
+        // tokio writes in the background, so wait for it before renaming
+        fh.flush().await.map_err(|source| Error::SaveDbAsync {
+            source,
+            file: part.clone(),
+        })?;
+        drop(fh.into_std().await);
+        tokio::fs::rename(part, &file)
+            .await
+            .map_err(|source| Error::SaveDbAsync { source, file })?;
         Ok(())
     }
 

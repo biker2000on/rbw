@@ -1,5 +1,6 @@
 use crate::prelude::*;
 
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 pub fn make_all() -> Result<()> {
@@ -10,6 +11,19 @@ pub fn make_all() -> Result<()> {
     Ok(())
 }
 
+// These live in the user's profile, which other users cannot read.
+#[cfg(windows)]
+fn create_dir_all_with_permissions(
+    path: &std::path::Path,
+    _mode: u32,
+) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|source| Error::CreateDirectory {
+        source,
+        file: path.to_path_buf(),
+    })
+}
+
+#[cfg(unix)]
 fn create_dir_all_with_permissions(
     path: &std::path::Path,
     mode: u32,
@@ -44,7 +58,9 @@ pub fn db_file(server: &str, email: &str) -> std::path::PathBuf {
     let server =
         percent_encoding::percent_encode(server.as_bytes(), INVALID_PATH)
             .to_string();
-    cache_dir().join(format!("{server}:{email}.json"))
+    // On NTFS, "a:b" is a hidden stream inside the file "a".
+    let sep = if cfg!(windows) { '_' } else { ':' };
+    cache_dir().join(format!("{server}{sep}{email}.json"))
 }
 
 pub fn pid_file() -> std::path::PathBuf {
@@ -89,6 +105,12 @@ fn data_dir() -> std::path::PathBuf {
     project_dirs.data_dir().to_path_buf()
 }
 
+#[cfg(windows)]
+fn runtime_dir() -> std::path::PathBuf {
+    cache_dir().join("run")
+}
+
+#[cfg(unix)]
 fn runtime_dir() -> std::path::PathBuf {
     let project_dirs =
         directories::ProjectDirs::from("", "", &profile()).unwrap();

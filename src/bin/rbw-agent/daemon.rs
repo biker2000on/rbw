@@ -1,86 +1,56 @@
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::windows::process::CommandExt as _;
 
 use anyhow::Context as _;
 
-pub struct StartupAck {
-    writer: std::os::unix::io::OwnedFd,
-}
+pub struct StartupAck;
 
 impl StartupAck {
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     pub fn ack(self) -> anyhow::Result<()> {
-        rustix::io::write(&self.writer, &[0])?;
         Ok(())
     }
 }
 
+/// Windows cannot fork, so this starts a second, windowless copy and waits until it answers.
 pub fn daemonize(no_daemonize: bool) -> anyhow::Result<Option<StartupAck>> {
-    if no_daemonize {
-        let mut pidfile = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o666)
-            .open(rbw::dirs::pid_file())
-            .context("failed to open pid file")?;
-        rustix::fs::flock(
-            &pidfile,
-            rustix::fs::FlockOperation::NonBlockingLockExclusive,
-        )
-        .context("failed to lock pid file")?;
-        writeln!(pidfile, "{}", std::process::id())
-            .context("failed to write pid file")?;
-        // don't close the pidfile until the process exits, to ensure it
-        // stays locked
-        std::mem::forget(pidfile);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+    if no_daemonize {
         return Ok(None);
     }
-
-    let stdout = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(rbw::dirs::agent_stdout_file())?;
-    let stderr = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(rbw::dirs::agent_stderr_file())?;
-
-    let (r, w) = rustix::pipe::pipe()?;
-    let daemonize = daemonize::Daemonize::new()
-        .pid_file(rbw::dirs::pid_file())
-        .stdout(stdout)
-        .stderr(stderr);
-    let res = match daemonize.execute() {
-        daemonize::Outcome::Parent(_) => {
-            drop(w);
-            let mut buf = [0; 1];
-            // unwraps are necessary because not really a good way to handle
-            // errors here otherwise
-            rustix::io::read(&r, &mut buf).unwrap();
-            drop(r);
-            std::process::exit(0);
-        }
-        daemonize::Outcome::Child(res) => res,
-    };
-
-    drop(r);
-
-    match res {
-        Ok(_) => (),
-        Err(e) => {
-            // XXX super gross, but daemonize removed the ability to match
-            // on specific error types for some reason?
-            if e.to_string().contains("unable to lock pid file") {
-                // this means that there is already an agent running, so
-                // return a special exit code to allow the cli to detect
-                // this case and not error out
-                std::process::exit(23);
-            } else {
-                panic!("failed to daemonize: {e}");
-            }
-        }
+    if rbw::windows::connect().is_ok() {
+        // the client treats this code as "already running"
+        std::process::exit(23);
     }
 
-    Ok(Some(StartupAck { writer: w }))
+    let log = |path| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+    };
+    rbw::windows::keep_stdio_private();
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .arg("--no-daemonize")
+        .stdin(std::process::Stdio::null())
+        .stdout(log(rbw::dirs::agent_stdout_file())?)
+        .stderr(log(rbw::dirs::agent_stderr_file())?)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .context("failed to start the background agent")?;
+    for _ in 0..1000 {
+        if rbw::windows::connect().is_ok() {
+            std::process::exit(0);
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!(
+                "the background agent stopped ({status}); see {}",
+                rbw::dirs::agent_stderr_file().display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    anyhow::bail!("the background agent did not answer")
 }

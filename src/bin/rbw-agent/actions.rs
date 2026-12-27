@@ -113,7 +113,7 @@ pub async fn login(
             )
             .await
             .context("failed to read password from pinentry")?;
-            match rbw::actions::login(&email, password.clone(), None, None)
+            match rbw::actions::login(&email, password.clone(), None, None, None)
                 .await
             {
                 Ok((
@@ -264,6 +264,7 @@ async fn two_factor(
             password.clone(),
             Some(code),
             Some(provider),
+            None,
         )
         .await
         {
@@ -523,11 +524,11 @@ pub async fn sync(
     };
     let (
         access_token,
-        (protected_key, protected_private_key, protected_org_keys, entries),
+        (protected_key, protected_private_key, protected_org_keys, entries, raw),
     ) = rbw::actions::sync(&access_token, &refresh_token)
         .await
         .context("failed to sync database from server")?;
-    state.lock().await.set_master_password_reprompt(&entries);
+    state.lock().await.set_master_password_reprompt(&entries, Some(&raw));
     if let Some(access_token) = access_token {
         db.access_token = Some(access_token);
     }
@@ -535,6 +536,7 @@ pub async fn sync(
     db.protected_private_key = Some(protected_private_key);
     db.protected_org_keys = protected_org_keys;
     db.entries = entries;
+    db.raw = Some(raw);
     save_db(&db).await?;
 
     if let Err(e) = subscribe_to_notifications(state.clone()).await {
@@ -558,7 +560,7 @@ async fn decrypt_cipher(
     let mut state = state.lock().await;
     if !state.master_password_reprompt_initialized() {
         let db = load_db().await?;
-        state.set_master_password_reprompt(&db.entries);
+        state.set_master_password_reprompt(&db.entries, db.raw.as_deref());
     }
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
@@ -686,6 +688,226 @@ pub async fn decrypt(
     respond_decrypt(sock, plaintext).await?;
 
     Ok(())
+}
+
+/// Decrypts a whole vault at once. Values that cannot be read, or that ask for the master password again, come back empty.
+pub async fn decrypt_many(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    groups: &[rbw::protocol::Group],
+) -> anyhow::Result<()> {
+    let mut state = state.lock().await;
+    if state.needs_unlock() {
+        return Err(anyhow::anyhow!("agent is locked"));
+    }
+    if !state.master_password_reprompt_initialized() {
+        let db = load_db().await?;
+        state.set_master_password_reprompt(&db.entries, db.raw.as_deref());
+    }
+    let groups = groups
+        .iter()
+        .map(|g| {
+            let keys = state.key(g.org_id.as_deref());
+            let entry_key = g.entry_key.as_deref().map(|k| {
+                rbw::cipherstring::CipherString::new(k)
+                    .and_then(|k| {
+                        k.decrypt_locked_symmetric(
+                            keys.ok_or(rbw::error::Error::InvalidMac)?,
+                        )
+                    })
+                    .map(rbw::locked::Keys::new)
+                    .ok()
+            });
+            g.values
+                .iter()
+                .map(|v| {
+                    let hash: [u8; 32] = sha2::Sha256::digest(v).into();
+                    if state.master_password_reprompt.contains(&hash)
+                        || matches!(entry_key, Some(None))
+                    {
+                        return None;
+                    }
+                    rbw::cipherstring::CipherString::new(v)
+                        .and_then(|c| {
+                            c.decrypt_symmetric(
+                                keys.ok_or(rbw::error::Error::InvalidMac)?,
+                                entry_key.as_ref().and_then(Option::as_ref),
+                            )
+                        })
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                })
+                .collect()
+        })
+        .collect();
+    drop(state);
+    sock.send(&rbw::protocol::Response::DecryptMany { groups }).await
+}
+
+/// Signs in or unlocks with a password the client already has.
+pub async fn open(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    open: &rbw::protocol::Open,
+) -> anyhow::Result<()> {
+    use rbw::api::TwoFactorProviderType as Method;
+
+    let mut buf = rbw::locked::Vec::new();
+    buf.extend(open.password.bytes());
+    let password = rbw::locked::Password::new(buf);
+    let email = config_email().await?;
+    let db = load_db().await.unwrap_or_else(|_| rbw::db::Db::new());
+    let mut need = None;
+    if db.needs_login() || db.protected_private_key.is_none() {
+        let method = match open.method {
+            Some(0) => Some(Method::Authenticator),
+            Some(1) => Some(Method::Email),
+            Some(3) => Some(Method::Yubikey),
+            _ => None,
+        };
+        let code = open.code.as_deref();
+        match rbw::actions::login(
+            &email,
+            password.clone(),
+            code,
+            code.and(method),
+            open.device_code.as_deref(),
+        )
+        .await
+        {
+            Ok((access, refresh, kdf, iterations, memory, parallelism, key)) => {
+                login_success(
+                    state, access, refresh, kdf, iterations, memory,
+                    parallelism, key, password, db, email,
+                )
+                .await?;
+            }
+            Err(rbw::error::Error::DeviceVerificationRequired) => {
+                need = Some("device".to_string());
+            }
+            Err(rbw::error::Error::TwoFactorRequired { .. })
+                if code.is_some() =>
+            {
+                return Err(anyhow::anyhow!("That code was not accepted."));
+            }
+            Err(rbw::error::Error::TwoFactorRequired {
+                providers,
+                sso_email_2fa_session_token,
+            }) => {
+                let usable: Vec<_> =
+                    [Method::Authenticator, Method::Yubikey, Method::Email]
+                        .into_iter()
+                        .filter(|m| {
+                            providers.contains(m)
+                                && method.is_none_or(|x| x == *m)
+                        })
+                        .collect();
+                need = Some(match usable.as_slice() {
+                    [] => {
+                        return Err(anyhow::anyhow!(
+                            "None of this account's two-step login methods work here."
+                        ))
+                    }
+                    [m] => {
+                        if let (Method::Email, Some(token)) =
+                            (m, sso_email_2fa_session_token)
+                        {
+                            rbw::actions::send_two_factor_email(&email, &token)
+                                .await?;
+                        }
+                        format!("code:{}", *m as u8)
+                    }
+                    _ => "method".to_string(),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        let missing = || anyhow::anyhow!("the local copy is incomplete");
+        let (keys, org_keys) = rbw::actions::unlock(
+            &email,
+            &password,
+            db.kdf.ok_or_else(missing)?,
+            db.iterations.ok_or_else(missing)?,
+            db.memory,
+            db.parallelism,
+            db.protected_key.as_deref().ok_or_else(missing)?,
+            db.protected_private_key.as_deref().ok_or_else(missing)?,
+            &db.protected_org_keys,
+        )?;
+        unlock_success(state, keys, org_keys).await?;
+    }
+    sock.send(&rbw::protocol::Response::Open { need }).await
+}
+
+fn no_keys() -> anyhow::Error {
+    anyhow::anyhow!("the keys for that vault or organization are missing")
+}
+
+pub async fn encrypt_many(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    groups: &[rbw::protocol::Group],
+) -> anyhow::Result<()> {
+    use rbw::cipherstring::CipherString;
+
+    let state = state.lock().await;
+    if state.needs_unlock() {
+        return Err(anyhow::anyhow!("agent is locked"));
+    }
+    let mut done = vec![];
+    for g in groups {
+        let keys = state.key(g.org_id.as_deref()).ok_or_else(no_keys)?;
+        let own = match &g.entry_key {
+            Some(k) => Some(rbw::locked::Keys::new(
+                CipherString::new(k)?.decrypt_locked_symmetric(keys)?,
+            )),
+            None => None,
+        };
+        let keys = own.as_ref().unwrap_or(keys);
+        done.push(
+            g.values
+                .iter()
+                .map(|v| {
+                    CipherString::encrypt_symmetric(keys, v.as_bytes())
+                        .map(|c| c.to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    drop(state);
+    sock.send(&rbw::protocol::Response::EncryptMany { groups: done })
+        .await
+}
+
+pub async fn rewrap(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    group: &rbw::protocol::Group,
+    to_org: &str,
+) -> anyhow::Result<()> {
+    use rbw::cipherstring::CipherString;
+
+    let state = state.lock().await;
+    if state.needs_unlock() {
+        return Err(anyhow::anyhow!("agent is locked"));
+    }
+    let from = state.key(group.org_id.as_deref()).ok_or_else(no_keys)?;
+    let to = state.key(Some(to_org)).ok_or_else(no_keys)?;
+    let done = group
+        .values
+        .iter()
+        .map(|v| {
+            let plain = zeroize::Zeroizing::new(
+                CipherString::new(v)?.decrypt_symmetric(from, None)?,
+            );
+            CipherString::encrypt_symmetric(to, &plain)
+                .map(|c| c.to_string())
+        })
+        .collect::<rbw::error::Result<Vec<_>>>()?;
+    drop(state);
+    sock.send(&rbw::protocol::Response::EncryptMany { groups: vec![done] })
+        .await
 }
 
 pub async fn encrypt(

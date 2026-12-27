@@ -18,6 +18,7 @@ pub async fn login(
     password: crate::locked::Password,
     two_factor_token: Option<&str>,
     two_factor_provider: Option<crate::api::TwoFactorProviderType>,
+    new_device_otp: Option<&str>,
 ) -> Result<(
     String,
     String,
@@ -47,6 +48,7 @@ pub async fn login(
             &identity.master_password_hash,
             two_factor_token,
             two_factor_provider,
+            new_device_otp,
         )
         .await?;
 
@@ -143,6 +145,7 @@ pub async fn sync(
         String,
         std::collections::HashMap<String, String>,
         Vec<crate::db::Entry>,
+        Box<serde_json::value::RawValue>,
     ),
 )> {
     with_exchange_refresh_token_async(
@@ -163,6 +166,7 @@ async fn sync_once(
     String,
     std::collections::HashMap<String, String>,
     Vec<crate::db::Entry>,
+    Box<serde_json::value::RawValue>,
 )> {
     let (client, _) = api_client_async().await?;
     client.sync(access_token).await
@@ -274,6 +278,20 @@ pub fn list_folders(
 fn list_folders_once(access_token: &str) -> Result<Vec<(String, String)>> {
     let (client, _) = api_client()?;
     client.folders(access_token)
+}
+
+/// Sends one change. An empty body is sent as no body.
+pub fn call(
+    access_token: &str,
+    refresh_token: &str,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<(Option<String>, serde_json::Value)> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.call(access_token, method, path, body)
+    })
 }
 
 pub fn create_folder(

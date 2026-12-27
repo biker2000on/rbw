@@ -1,0 +1,15 @@
+# rbw on Windows
+
+A port of [rbw](https://github.com/doy/rbw) 1.15.0 to Windows, with extra commands for whole-vault work.
+
+- Install with [Scoop](https://scoop.sh): `scoop bucket add biker2000on https://github.com/biker2000on/scoop-bucket`, then `scoop install biker2000on/rbw`.
+- Build: `cargo build --release`. Keep `rbw.exe` and `rbw-agent.exe` together.
+- Test: `node tests/windows.cjs` and `node tests/edit.cjs`. They use a local stand-in server with made-up data and a throwaway profile.
+- Typed use needs a pinentry program: `rbw config set pinentry <path to pinentry-w32.exe>`.
+- The agent listens on a named pipe that only the current Windows user can open. Other programs can't read its memory.
+- Not on Windows: the SSH agent.
+
+New commands: `folders`, `folder add|rename|remove`, `move`, `collections`. For programs: `vault` (whole vault as JSON), `apply` (a list of changes, see `src/vault.rs`), `export` (whole items by id, passkeys included), `open` (unlock from standard input) and `keep-open`.
+Needs mio 1.2.4 or newer: older versions corrupt memory when pipe clients come and go quickly, which crashed the agent.
+The Unix side of the changed files has not been compiled since the port.
+`vault` also says which passkeys an item holds (`passkeyList`, never the key), and `apply` has a `passkey` change that adds one or updates its counter. `replace` gives an item the contents of an exported one and keeps its place, files and history.
