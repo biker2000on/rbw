@@ -230,6 +230,14 @@ pub enum Action {
     EncryptMany {
         groups: Vec<Group>,
     },
+    /// Like `EncryptMany` for one group, with the values given as base64 because they are not text.
+    EncryptBytes {
+        group: Group,
+    },
+    /// The other way round. Used for the keys of files and Sends.
+    DecryptBytes {
+        group: Group,
+    },
     /// Encrypts the same contents for another owner, without the client seeing them.
     Rewrap {
         group: Group,

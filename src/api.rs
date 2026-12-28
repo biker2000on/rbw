@@ -830,6 +830,92 @@ pub struct Client {
 
 /// Waits when the server says there were too many requests. It refuses those before doing anything, so sending them
 /// again can't do the same thing twice.
+/// Files can take far longer than the usual limit.
+fn patient() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(840))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|source| Error::CreateReqwestClient { source })
+}
+
+fn answer(
+    mut req: reqwest::blocking::RequestBuilder,
+) -> Result<serde_json::Value> {
+    let mut pace = Pace::new(120);
+    let res = loop {
+        let again = req.try_clone();
+        let res = req.send().map_err(|source| Error::Reqwest { source })?;
+        let (Some(again), Some(wait)) =
+            (again, pace.wait(res.status(), res.headers()))
+        else {
+            break res;
+        };
+        std::thread::sleep(wait);
+        req = again;
+    };
+    let status = res.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(Error::RequestUnauthorized);
+    }
+    let text = res.text().map_err(|source| Error::Reqwest { source })?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_default();
+    if status.is_success() {
+        return Ok(json);
+    }
+    Err(json["message"].as_str().map_or(
+        Error::RequestFailed {
+            status: status.as_u16(),
+        },
+        |m| Error::Refused {
+            message: format!("the server refused: {m}"),
+        },
+    ))
+}
+
+/// Sends an encrypted file to the storage address that Bitwarden named.
+pub fn store(url: &str, data: Vec<u8>) -> Result<()> {
+    let version = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|q| q.0 == "sv")
+                .map(|q| q.1.into_owned())
+        })
+        .unwrap_or_default();
+    let res = patient()?
+        .put(url)
+        .header("x-ms-version", version)
+        .header("x-ms-blob-type", "BlockBlob")
+        .body(data)
+        .send()
+        .map_err(|e| Error::Reqwest {
+            source: e.without_url(),
+        })?;
+    if res.status().is_success() {
+        Ok(())
+    } else {
+        Err(Error::RequestFailed {
+            status: res.status().as_u16(),
+        })
+    }
+}
+
+/// Fetches an encrypted file. The address works without signing in, so it never goes in a message.
+pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    let gone = |source: reqwest::Error| Error::Reqwest {
+        source: source.without_url(),
+    };
+    let res = patient()?.get(url).send().map_err(gone)?;
+    if !res.status().is_success() {
+        return Err(Error::RequestFailed {
+            status: res.status().as_u16(),
+        });
+    }
+    Ok(res.bytes().map_err(gone)?.to_vec())
+}
+
 struct Pace {
     tries: u32,
     left: std::time::Duration,
@@ -1588,46 +1674,49 @@ impl Client {
         let method = method.parse().map_err(|_| Error::Refused {
             message: format!("bad method {method}"),
         })?;
-        let mut req = reqwest::blocking::Client::new()
+        let mut req = self.request(access_token, method, path)?;
+        if !body.is_null() {
+            req = req.json(body);
+        }
+        answer(req)
+    }
+
+    fn request(
+        &self,
+        access_token: &str,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::blocking::RequestBuilder> {
+        Ok(patient()?
             .request(method, self.api_url(path))
             .header("Authorization", format!("Bearer {access_token}"))
             .header("Bitwarden-Client-Name", BITWARDEN_CLIENT)
             // without this the server refuses to save items that hold a passkey
             .header("Bitwarden-Client-Version", "2024.12.0")
-            .header("Device-Type", DEVICE_TYPE.to_string());
-        if !body.is_null() {
-            req = req.json(body);
-        }
-        let mut pace = Pace::new(120);
-        let res = loop {
-            let again = req.try_clone();
-            let res = req.send().map_err(|source| Error::Reqwest { source })?;
-            let (Some(again), Some(wait)) =
-                (again, pace.wait(res.status(), res.headers()))
-            else {
-                break res;
-            };
-            std::thread::sleep(wait);
-            req = again;
-        };
-        let status = res.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(Error::RequestUnauthorized);
-        }
-        let text = res.text().map_err(|source| Error::Reqwest { source })?;
-        let json: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or_default();
-        if status.is_success() {
-            return Ok(json);
-        }
-        Err(json["message"].as_str().map_or(
-            Error::RequestFailed {
-                status: status.as_u16(),
-            },
-            |m| Error::Refused {
-                message: format!("the server refused: {m}"),
-            },
-        ))
+            .header("Device-Type", DEVICE_TYPE.to_string()))
+    }
+
+    /// Sends an encrypted file to Bitwarden itself.
+    pub fn upload(
+        &self,
+        access_token: &str,
+        path: &str,
+        name: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let edge = format!("rbw-{}", uuid::Uuid::new_v4().simple());
+        let mut body = format!("--{edge}\r\nContent-Disposition: form-data; name=\"data\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+        body.extend(data);
+        body.extend(format!("\r\n--{edge}--\r\n").as_bytes());
+        answer(
+            self.request(access_token, reqwest::Method::POST, path)?
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={edge}"),
+                )
+                .body(body),
+        )
+        .map(|_| ())
     }
 
     pub fn create_folder(

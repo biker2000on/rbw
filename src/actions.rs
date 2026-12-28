@@ -294,6 +294,19 @@ pub fn call(
     })
 }
 
+pub fn upload(
+    access_token: &str,
+    refresh_token: &str,
+    path: &str,
+    name: &str,
+    data: &[u8],
+) -> Result<(Option<String>, ())> {
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        let (client, _) = api_client()?;
+        client.upload(access_token, path, name, data)
+    })
+}
+
 pub fn create_folder(
     access_token: &str,
     refresh_token: &str,

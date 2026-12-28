@@ -173,6 +173,20 @@ pub fn encrypt_many(
     .context("the agent returned nothing")
 }
 
+/// For keys, which are not text. Values go in and come out as base64.
+pub fn bytes(
+    group: rbw::protocol::Group,
+    encrypt: bool,
+) -> anyhow::Result<Vec<String>> {
+    encrypted(if encrypt {
+        rbw::protocol::Action::EncryptBytes { group }
+    } else {
+        rbw::protocol::Action::DecryptBytes { group }
+    })?
+    .pop()
+    .context("the agent returned nothing")
+}
+
 pub fn rewrap(
     group: rbw::protocol::Group,
     to_org: &str,

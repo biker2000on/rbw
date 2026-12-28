@@ -178,6 +178,14 @@ async fn handle_request(
             crate::actions::encrypt_many(sock, state.clone(), groups).await?;
             true
         }
+        rbw::protocol::Action::EncryptBytes { group } => {
+            crate::actions::bytes(sock, state.clone(), group, true).await?;
+            true
+        }
+        rbw::protocol::Action::DecryptBytes { group } => {
+            crate::actions::bytes(sock, state.clone(), group, false).await?;
+            true
+        }
         rbw::protocol::Action::Rewrap { group, to_org } => {
             crate::actions::rewrap(sock, state.clone(), group, to_org)
                 .await?;

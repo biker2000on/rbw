@@ -6,6 +6,8 @@ use clap::{CommandFactory as _, Parser as _};
 mod actions;
 mod commands;
 mod sock;
+mod files;
+mod sends;
 mod vault;
 
 #[derive(Debug, clap::Args)]
@@ -274,6 +276,11 @@ enum Opt {
     Apply,
 
     #[command(
+        about = "Save, add or remove an attached file, given as JSON on standard input"
+    )]
+    File,
+
+    #[command(
         about = "Unlock with JSON on standard input instead of a prompt"
     )]
     Open,
@@ -324,6 +331,7 @@ impl Opt {
             Self::Vault => "vault".to_string(),
             Self::Export => "export".to_string(),
             Self::Apply => "apply".to_string(),
+            Self::File => "file".to_string(),
             Self::Open => "open".to_string(),
             Self::KeepOpen => "keep-open".to_string(),
             Self::Lock => "lock".to_string(),
@@ -528,6 +536,7 @@ fn main() {
         Opt::Vault => vault::vault(),
         Opt::Export => vault::export(),
         Opt::Apply => vault::apply(),
+        Opt::File => vault::file(),
         Opt::Open => vault::open(),
         Opt::KeepOpen => vault::keep_open(),
         Opt::Lock => commands::lock(),

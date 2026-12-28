@@ -13,7 +13,7 @@ const SECRET: [(&str, &[&str]); 4] = [
 
 /// Goes up when `keep` starts keeping more. Older copies are fetched again, because saving an item from a copy that
 /// lacks a part of it would erase that part.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// Keeps every part of an item, because saving one replaces all of it. Contents stay encrypted.
 pub fn keep(sync: &Value) -> Value {
@@ -36,8 +36,16 @@ pub fn keep(sync: &Value) -> Value {
             a.remove("url"); // a download link that works without signing in
         }
     }
+    let mut sends = list(&sync["sends"]);
+    for s in sends.iter_mut().filter_map(Value::as_object_mut) {
+        s.remove("object");
+        let locked = s.remove("password").is_some_and(|p| p.is_string()); // only a hash, but nobody needs it
+        s.insert("hasPassword".into(), locked.into());
+    }
     json!({
         "version": VERSION,
+        "premium": sync["profile"]["premium"] == true || sync["profile"]["premiumFromOrganization"] == true,
+        "sends": sends,
         "folders": list(&sync["folders"]).iter().map(|f| pick(f, &["id", "name"])).collect::<Vec<_>>(),
         "collections": list(&sync["collections"]).iter()
             .map(|c| pick(c, &["id", "organizationId", "name", "readOnly", "hidePasswords", "manage", "type", "externalId"])).collect::<Vec<_>>(),
@@ -138,6 +146,15 @@ pub enum Op {
         /// Filled in only when the login has none.
         username: Option<String>,
     },
+    /// Adds many personal items at once. `folder` counts into `folders`.
+    Import { folders: Vec<NewFolder>, items: Vec<NewItem> },
+    AddSend {
+        #[serde(rename = "ref")]
+        reference: String,
+        send: NewSend,
+    },
+    EditSend { id: String, revision: String, send: NewSend },
+    RemoveSends { ids: Vec<String> },
     /// Gives personal items to an organization.
     Share { ids: Vec<String>, org: String, cols: Vec<String> },
     /// The new collection opens to the people who can use `like`, or only to its maker.
@@ -152,6 +169,45 @@ pub enum Op {
     RenameCollections { org: String, changes: Vec<Rename> },
     /// Refuses when an item would be left in no collection.
     RemoveCollections { org: String, ids: Vec<String> },
+}
+
+/// A folder that exists has an `id`. The others are made.
+#[derive(serde::Deserialize, Debug)]
+pub struct NewFolder {
+    pub id: Option<String>,
+    pub path: String,
+}
+#[derive(serde::Deserialize, Debug)]
+pub struct NewItem {
+    pub item: Value,
+    pub folder: Option<usize>,
+}
+/// Dates are written the way the server writes them.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSend {
+    pub name: String,
+    #[serde(default)]
+    pub notes: String,
+    pub text: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    /// The file to send. It can't be replaced afterwards.
+    pub file: Option<std::path::PathBuf>,
+    pub max_access: Option<u32>,
+    pub expires: Option<String>,
+    pub deletes: String,
+    /// Nothing leaves it as it was, and an empty one removes it.
+    pub password: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    pub hide_email: bool,
+}
+impl std::fmt::Debug for NewSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("NewSend")
+    }
 }
 
 /// Changes to one item. Whatever is not mentioned stays exactly as the server has it.

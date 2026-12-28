@@ -93,6 +93,31 @@ impl CipherString {
         }
     }
 
+    /// The form Bitwarden stores files in: the kind, the start value, the seal, and then the contents.
+    pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Symmetric {
+                iv,
+                ciphertext,
+                mac: Some(mac),
+            } => Some([&[2], iv.as_slice(), mac, ciphertext].concat()),
+            _ => None,
+        }
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        if b.len() < 65 || b[0] != 2 {
+            return Err(Error::InvalidCipherString {
+                reason: "the file is not in a known format".to_string(),
+            });
+        }
+        Ok(Self::Symmetric {
+            iv: b[1..17].to_vec(),
+            mac: Some(b[17..49].to_vec()),
+            ciphertext: b[49..].to_vec(),
+        })
+    }
+
     pub fn encrypt_symmetric(
         keys: &crate::locked::Keys,
         plaintext: &[u8],

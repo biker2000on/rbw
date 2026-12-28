@@ -880,6 +880,59 @@ pub async fn encrypt_many(
         .await
 }
 
+/// Encrypts or decrypts values that are not text, given and returned as base64.
+pub async fn bytes(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    group: &rbw::protocol::Group,
+    encrypt: bool,
+) -> anyhow::Result<()> {
+    use rbw::cipherstring::CipherString;
+
+    let mut state = state.lock().await;
+    if state.needs_unlock() {
+        return Err(anyhow::anyhow!("agent is locked"));
+    }
+    if !encrypt {
+        if !state.master_password_reprompt_initialized() {
+            let db = load_db().await?;
+            state.set_master_password_reprompt(&db.entries, db.raw.as_deref());
+        }
+        let guarded = |v: &String| {
+            let hash: [u8; 32] = sha2::Sha256::digest(v).into();
+            state.master_password_reprompt.contains(&hash)
+        };
+        if group.values.iter().any(guarded) {
+            return Err(anyhow::anyhow!("that needs the master password"));
+        }
+    }
+    let keys = state.key(group.org_id.as_deref()).ok_or_else(no_keys)?;
+    let own = match &group.entry_key {
+        Some(k) => Some(rbw::locked::Keys::new(
+            CipherString::new(k)?.decrypt_locked_symmetric(keys)?,
+        )),
+        None => None,
+    };
+    let keys = own.as_ref().unwrap_or(keys);
+    let done = group
+        .values
+        .iter()
+        .map(|v| -> anyhow::Result<String> {
+            Ok(if encrypt {
+                let plain = zeroize::Zeroizing::new(rbw::base64::decode(v)?);
+                CipherString::encrypt_symmetric(keys, &plain)?.to_string()
+            } else {
+                rbw::base64::encode(zeroize::Zeroizing::new(
+                    CipherString::new(v)?.decrypt_symmetric(keys, None)?,
+                ))
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    drop(state);
+    sock.send(&rbw::protocol::Response::EncryptMany { groups: vec![done] })
+        .await
+}
+
 pub async fn rewrap(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,

@@ -5,19 +5,22 @@ use anyhow::Context as _;
 use rbw::vault::{Edit, Op, Rename};
 use serde_json::{json, Value};
 
-use crate::commands::{load_db, save_db, unlock};
+use crate::{
+    commands::{load_db, save_db, unlock},
+    files, sends,
+};
 
 /// The server refuses more ids than this in one request.
 const MOST: usize = 500;
 
-fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+pub fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().map_or(&[], Vec::as_slice)
 }
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn raw() -> anyhow::Result<Value> {
+pub fn raw() -> anyhow::Result<Value> {
     let kept = || -> anyhow::Result<Option<Value>> {
         let raw = load_db()?.raw.map(|r| serde_json::from_str::<Value>(r.get())).transpose()?;
         Ok(raw.filter(|r| r["version"] == rbw::vault::VERSION))
@@ -43,6 +46,8 @@ fn encrypted<'a>(v: &'a mut Value, out: &mut Vec<&'a mut Value>) {
 fn trim(i: &mut Value) {
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
     i["files"] = count(&i["attachments"]).into();
+    // without a key of its own a file is in the format from before 2018
+    i["fileList"] = list(i, "attachments").iter().map(|a| json!({ "id": a["id"], "name": a["fileName"], "size": a["size"], "old": a["key"].is_null() })).collect();
     i["passkeys"] = count(&i["login"]["fido2Credentials"]).into();
     i.as_object_mut().map(|o| o.remove("attachments"));
     // Enough to tell which passkey is wanted. The key itself only comes out through `export`.
@@ -62,11 +67,43 @@ fn read(mut v: Value) -> anyhow::Result<Value> {
     if let Some(items) = v["items"].as_array_mut() {
         items.iter_mut().for_each(trim);
     }
-    decrypt(v, false)
+    let sends = v.as_object_mut().and_then(|o| o.remove("sends")).unwrap_or_default();
+    let mut v = decrypt(v, false, None)?;
+    v["sends"] = sends::read(&sends)?;
+    Ok(v)
+}
+
+/// The keys worked out from the master password itself, for items that ask for it again. The agent refuses those.
+pub struct Checked {
+    keys: rbw::locked::Keys,
+    orgs: HashMap<String, rbw::locked::Keys>,
+}
+pub fn check(password: &str) -> anyhow::Result<Checked> {
+    let db = load_db()?;
+    let missing = || anyhow::anyhow!("the local copy is incomplete");
+    let mut buf = rbw::locked::Vec::new();
+    buf.extend(password.bytes());
+    let email = rbw::config::Config::load()?.email.context("no account is set up")?;
+    let (keys, orgs) = rbw::actions::unlock(
+        &email, &rbw::locked::Password::new(buf), db.kdf.ok_or_else(missing)?, db.iterations.ok_or_else(missing)?, db.memory, db.parallelism,
+        db.protected_key.as_deref().ok_or_else(missing)?, db.protected_private_key.as_deref().ok_or_else(missing)?, &db.protected_org_keys,
+    )?;
+    Ok(Checked { keys, orgs })
+}
+impl Checked {
+    fn open(&self, g: &rbw::protocol::Group) -> anyhow::Result<Vec<Option<String>>> {
+        use rbw::cipherstring::CipherString;
+        let keys = match &g.org_id {
+            Some(o) => self.orgs.get(o).context("the keys for that organization are missing")?,
+            None => &self.keys,
+        };
+        let own = g.entry_key.as_ref().map(|k| CipherString::new(k)?.decrypt_locked_symmetric(keys).map(rbw::locked::Keys::new)).transpose()?;
+        Ok(g.values.iter().map(|v| CipherString::new(v).and_then(|c| c.decrypt_symmetric(keys, own.as_ref())).ok().and_then(|b| String::from_utf8(b).ok())).collect())
+    }
 }
 
 /// When `strict`, a value that can't be read is an error instead of null.
-fn decrypt(mut v: Value, strict: bool) -> anyhow::Result<Value> {
+fn decrypt(mut v: Value, strict: bool, checked: Option<&Checked>) -> anyhow::Result<Value> {
     let mut groups = vec![];
     let mut spots = vec![];
     for (kind, items) in v.as_object_mut().into_iter().flatten() {
@@ -74,7 +111,7 @@ fn decrypt(mut v: Value, strict: bool) -> anyhow::Result<Value> {
             let owned = |k: &str| i[k].as_str().map(ToString::to_string);
             let (org_id, entry_key) = (owned("organizationId"), owned("key"));
             if kind == "items" {
-                if i["viewPassword"] == false || i["reprompt"].as_u64().unwrap_or(0) != 0 {
+                if i["viewPassword"] == false || (checked.is_none() && i["reprompt"].as_u64().unwrap_or(0) != 0) {
                     rbw::vault::secrets(i).into_iter().for_each(|s| *s = Value::Null);
                 }
                 i.as_object_mut().map(|o| o.remove("key"));
@@ -89,7 +126,10 @@ fn decrypt(mut v: Value, strict: bool) -> anyhow::Result<Value> {
             spots.push(found);
         }
     }
-    let done = crate::actions::decrypt_many(groups)?;
+    let done = match checked {
+        Some(c) => groups.iter().map(|g| c.open(g)).collect::<anyhow::Result<Vec<_>>>()?,
+        None => crate::actions::decrypt_many(groups)?,
+    };
     for (spots, plain) in spots.into_iter().zip(done) {
         for (spot, plain) in spots.into_iter().zip(plain) {
             anyhow::ensure!(plain.is_some() || !strict, "part of an item could not be read, so nothing was copied");
@@ -99,7 +139,7 @@ fn decrypt(mut v: Value, strict: bool) -> anyhow::Result<Value> {
     Ok(v)
 }
 
-fn call(method: &str, path: &str, body: &Value) -> anyhow::Result<Value> {
+pub fn call(method: &str, path: &str, body: &Value) -> anyhow::Result<Value> {
     let mut db = load_db()?;
     let (Some(access), Some(refresh)) = (&db.access_token, &db.refresh_token) else {
         anyhow::bail!("not logged in");
@@ -110,6 +150,18 @@ fn call(method: &str, path: &str, body: &Value) -> anyhow::Result<Value> {
         save_db(&db)?;
     }
     Ok(res)
+}
+
+pub fn upload(path: &str, name: &str, data: &[u8]) -> anyhow::Result<()> {
+    let mut db = load_db()?;
+    let (Some(access), Some(refresh)) = (&db.access_token, &db.refresh_token) else {
+        anyhow::bail!("not logged in");
+    };
+    if let (Some(token), ()) = rbw::actions::upload(access, refresh, path, name, data)? {
+        db.access_token = Some(token);
+        save_db(&db)?;
+    }
+    Ok(())
 }
 
 fn in_batches(ids: &[String], mut f: impl FnMut(&[String]) -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -159,7 +211,7 @@ fn denied(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// The current time the way the server writes it.
-fn now() -> String {
+pub fn now() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let (days, s) = (t / 86400 + 719_468, t % 86400);
     let era = days / 146_097;
@@ -181,7 +233,7 @@ fn checksum(uri: &str) -> String {
 const KINDS: [(u64, &str); 8] = [(1, "login"), (2, "secureNote"), (3, "card"), (4, "identity"), (5, "sshKey"), (6, "bankAccount"), (7, "driversLicense"), (8, "passport")];
 
 /// Finds an item that is safe to save. One that arrived incomplete must never be sent back.
-fn whole<'a>(raw: &'a Value, id: &str) -> anyhow::Result<&'a Value> {
+pub fn whole<'a>(raw: &'a Value, id: &str) -> anyhow::Result<&'a Value> {
     let i = list(raw, "items").iter().find(|i| i["id"] == id).context("that item is no longer there")?;
     let part = KINDS.iter().find(|k| i["type"] == k.0).map(|k| k.1).context("this kind of item can't be changed here")?;
     anyhow::ensure!(i["partialData"].is_null() && i["name"].as_str().is_some_and(rbw::vault::is_encrypted) && i[part].is_object(), "Bitwarden only sent part of this item, so it can't be changed here");
@@ -342,6 +394,14 @@ fn seal(item: &Value, folder: Option<&str>, org: Option<&str>, entry_key: Option
     Ok(b)
 }
 
+fn import(folders: &[rbw::vault::NewFolder], items: &[rbw::vault::NewItem]) -> anyhow::Result<()> {
+    anyhow::ensure!(items.len() <= 7000 && folders.len() <= 2000, "Bitwarden takes at most 7,000 items and 2,000 folders in one import");
+    let folders = folders.iter().map(|f| Ok(json!({ "id": f.id, "name": crate::actions::encrypt(&clean(&f.path)?, None)? }))).collect::<anyhow::Result<Vec<_>>>()?;
+    let ciphers = items.iter().map(|i| seal(&i.item, None, None, None)).collect::<anyhow::Result<Vec<_>>>()?;
+    let places: Vec<_> = items.iter().enumerate().filter_map(|(n, i)| Some(json!({ "key": n, "value": i.folder.filter(|f| *f < folders.len())? }))).collect();
+    call("POST", "/ciphers/import", &json!({ "folders": folders, "ciphers": ciphers, "folderRelationships": places })).map(|_| ())
+}
+
 fn replace(id: &str, revision: &str, item: &Value, raw: &Value) -> anyhow::Result<()> {
     let old = whole(raw, id)?;
     anyhow::ensure!(old["deletedDate"].is_null(), "restore the item before changing it");
@@ -349,7 +409,7 @@ fn replace(id: &str, revision: &str, item: &Value, raw: &Value) -> anyhow::Resul
     anyhow::ensure!(old["type"] == item["type"], "an item can't become another kind of item");
     let mut was = old.clone();
     was.as_object_mut().map(|o| o.remove("attachments")); // their keys are not text
-    let was = &decrypt(json!({ "items": [was] }), true)?["items"][0];
+    let was = &decrypt(json!({ "items": [was] }), true, None)?["items"][0];
     // what is about to be written over, newest first
     let mut past = vec![];
     let mut lose = |v: String| past.push(json!({ "password": v, "lastUsedDate": now() }));
@@ -456,6 +516,13 @@ fn one(op: &Op, raw: &Value, made: &mut HashMap<String, String>) -> anyhow::Resu
             made.insert(reference.clone(), res["id"].as_str().context("the server did not return the new item")?.to_string());
             Ok(())
         }
+        Op::Import { folders, items } => import(folders, items),
+        Op::AddSend { reference, send } => {
+            made.insert(reference.clone(), sends::add(send)?);
+            Ok(())
+        }
+        Op::EditSend { id, revision, send } => sends::edit(id, revision, send, raw),
+        Op::RemoveSends { ids } => ids.iter().try_for_each(|id| call("DELETE", &format!("/sends/{id}"), &Value::Null).map(|_| ())),
         Op::Edit(e) => edit(e, raw),
         Op::Replace { id, revision, item } => replace(id, revision, item, raw),
         Op::Passkey { id, revision, index, set, username } => passkey(id, revision, *index, set, username.as_deref(), raw),
@@ -534,7 +601,7 @@ fn change(ops: &[Op]) -> anyhow::Result<Outcome> {
     Ok(Outcome { made, error })
 }
 
-fn input() -> anyhow::Result<zeroize::Zeroizing<String>> {
+pub fn input() -> anyhow::Result<zeroize::Zeroizing<String>> {
     let mut s = zeroize::Zeroizing::new(String::new());
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s)
@@ -543,7 +610,7 @@ fn input() -> anyhow::Result<zeroize::Zeroizing<String>> {
 // ---- for other programs
 
 /// With RBW_NO_PROMPT set, a locked vault is an error and no password prompt ever appears.
-fn ready() -> anyhow::Result<()> {
+pub fn ready() -> anyhow::Result<()> {
     if std::env::var_os("RBW_NO_PROMPT").is_some() {
         crate::commands::unlocked()
     } else {
@@ -558,23 +625,57 @@ pub fn vault() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prints whole items, passkeys included, for copying them to another vault. Reads a JSON list of ids.
+/// What `export` reads: a list of ids, or this.
+#[derive(serde::Deserialize)]
+struct Wanted {
+    ids: Vec<String>,
+    /// Lets items out that ask for the master password again.
+    password: Option<zeroize::Zeroizing<String>>,
+    /// Leaves out what can't be read instead of stopping.
+    #[serde(default)]
+    skip: bool,
+}
+
+/// Prints whole items, passkeys included, for copying them to another vault.
 pub fn export() -> anyhow::Result<()> {
     ready()?;
-    let ids: Vec<String> = serde_json::from_str(&input()?).context("could not read the list")?;
+    let given = input()?;
+    let w: Wanted = match serde_json::from_str::<Vec<String>>(&given) {
+        Ok(ids) => Wanted { ids, password: None, skip: false },
+        Err(_) => serde_json::from_str(&given).map_err(|_| anyhow::anyhow!("could not read the list"))?,
+    };
+    let checked = w.password.as_ref().map(|p| check(p)).transpose()?;
     let raw = raw()?;
     let mut items = vec![];
-    for id in &ids {
-        let i = whole(&raw, id)?;
+    for id in &w.ids {
+        let i = match whole(&raw, id) {
+            Err(_) if w.skip => continue,
+            i => i?,
+        };
+        if w.skip && i["viewPassword"] == false {
+            continue;
+        }
         anyhow::ensure!(i["viewPassword"] != false, "the passwords in one of those items are hidden from you, so it can't be copied");
-        anyhow::ensure!(i["reprompt"].as_u64().unwrap_or(0) == 0, "one of those items asks for the master password again, so it can't be copied here");
+        anyhow::ensure!(checked.is_some() || i["reprompt"].as_u64().unwrap_or(0) == 0, "one of those items asks for the master password again, so it can't be copied here");
         let mut i = i.clone();
         // files have to be fetched separately, and their keys are not text
         i["files"] = i["attachments"].as_array().map_or(0, Vec::len).into();
         i.as_object_mut().map(|o| o.remove("attachments"));
         items.push(i);
     }
-    println!("{}", zeroize::Zeroizing::new(serde_json::to_string(&decrypt(json!({ "items": items }), true)?["items"])?).as_str());
+    println!("{}", zeroize::Zeroizing::new(serde_json::to_string(&decrypt(json!({ "items": items }), true, checked.as_ref())?["items"])?).as_str());
+    Ok(())
+}
+
+/// Saves, adds or removes an attached file, as asked for in JSON on standard input.
+pub fn file() -> anyhow::Result<()> {
+    ready()?;
+    let job: files::Job = serde_json::from_str(&input()?).context("could not read the request")?;
+    let error = files::run(&job, &raw()?).err().map(|e| format!("{e:#}"));
+    if !matches!(job, files::Job::Save { .. }) {
+        crate::actions::sync()?;
+    }
+    println!("{}", json!({ "made": {}, "error": error }));
     Ok(())
 }
 
