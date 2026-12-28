@@ -121,6 +121,9 @@ pub enum Op {
     Favorite { ids: Vec<String>, on: bool },
     Trash { ids: Vec<String> },
     Restore { ids: Vec<String> },
+    /// Out of sight without being deleted. Bitwarden's cloud only does this for paying accounts.
+    Archive { ids: Vec<String> },
+    Unarchive { ids: Vec<String> },
     /// Deletes for good. Only takes items that are already in the trash.
     Purge { ids: Vec<String> },
     /// Adds an item given in plain text, in the shape `vault` and `export` print.

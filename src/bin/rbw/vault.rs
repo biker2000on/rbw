@@ -557,6 +557,8 @@ fn one(op: &Op, raw: &Value, made: &mut HashMap<String, String>) -> anyhow::Resu
         }),
         Op::Trash { ids } => in_batches(ids, |ids| call("PUT", "/ciphers/delete", &json!({ "ids": ids })).map(|_| ())),
         Op::Restore { ids } => in_batches(ids, |ids| call("PUT", "/ciphers/restore", &json!({ "ids": ids })).map(|_| ())),
+        Op::Archive { ids } => in_batches(ids, |ids| call("PUT", "/ciphers/archive", &json!({ "ids": ids })).map(|_| ())),
+        Op::Unarchive { ids } => in_batches(ids, |ids| call("PUT", "/ciphers/unarchive", &json!({ "ids": ids })).map(|_| ())),
     }
 }
 
@@ -571,6 +573,8 @@ fn missed(ops: &[Op], raw: &Value, made: &HashMap<String, String>) -> usize {
             }
             Op::Trash { ids } => (ids, Box::new(|i| i["deletedDate"].is_null())),
             Op::Restore { ids } => (ids, Box::new(|i| !i["deletedDate"].is_null())),
+            Op::Archive { ids } => (ids, Box::new(|i| i["archivedDate"].is_null())),
+            Op::Unarchive { ids } => (ids, Box::new(|i| !i["archivedDate"].is_null())),
             Op::Purge { ids } => return ids.iter().filter(|id| items.contains_key(id.as_str())).count(),
             Op::Share { ids, org, .. } => (ids, Box::new(move |i| i["organizationId"] != org.as_str())),
             _ => return 0,
@@ -694,6 +698,19 @@ pub fn open() -> anyhow::Result<()> {
     let o: rbw::protocol::Open = serde_json::from_str(&input()?).map_err(|_| anyhow::anyhow!("could not read the request"))?;
     let need = crate::actions::open(o)?;
     println!("{}", json!({ "need": need }));
+    Ok(())
+}
+
+/// Prints the key that protects this vault. It is worked out from the password here, so the agent never gives it away.
+pub fn key() -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Given {
+        password: zeroize::Zeroizing<String>,
+    }
+    let g: Given = serde_json::from_str(&input()?).map_err(|_| anyhow::anyhow!("could not read the request"))?;
+    let c = check(&g.password)?;
+    let raw = zeroize::Zeroizing::new([c.keys.enc_key(), c.keys.mac_key()].concat());
+    println!("{}", zeroize::Zeroizing::new(json!({ "key": rbw::base64::encode(&raw[..]) }).to_string()).as_str());
     Ok(())
 }
 

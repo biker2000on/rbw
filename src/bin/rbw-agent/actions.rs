@@ -758,7 +758,31 @@ pub async fn open(
     let email = config_email().await?;
     let db = load_db().await.unwrap_or_else(|_| rbw::db::Db::new());
     let mut need = None;
-    if db.needs_login() || db.protected_private_key.is_none() {
+    if let Some(key) = &open.key {
+        let signed_in = !db.needs_login() && db.protected_key.is_some();
+        match db.protected_private_key.as_deref().filter(|_| signed_in) {
+            Some(private) => {
+                let raw = zeroize::Zeroizing::new(
+                    rbw::base64::decode(key.as_bytes())
+                        .map_err(|_| anyhow::anyhow!("that key is damaged"))?,
+                );
+                anyhow::ensure!(raw.len() == 64, "that key is damaged");
+                let mut buf = rbw::locked::Vec::new();
+                buf.extend(raw.iter().copied());
+                let keys = rbw::locked::Keys::new(buf);
+                let org_keys = rbw::actions::with_key(
+                    &keys,
+                    private,
+                    &db.protected_org_keys,
+                )
+                .map_err(|_| {
+                    anyhow::anyhow!("that key no longer opens this vault")
+                })?;
+                unlock_success(state, keys, org_keys).await?;
+            }
+            None => need = Some("password".to_string()),
+        }
+    } else if db.needs_login() || db.protected_private_key.is_none() {
         let method = match open.method {
             Some(0) => Some(Method::Authenticator),
             Some(1) => Some(Method::Email),

@@ -194,7 +194,11 @@ pub struct Group {
 /// Unlocks without a prompt. When a code is needed the caller asks again with it filled in.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Open {
+    #[serde(default)]
     pub password: zeroize::Zeroizing<String>,
+    /// What `rbw key` printed, instead of the password. It only unlocks: signing in needs the password.
+    #[serde(default)]
+    pub key: Option<zeroize::Zeroizing<String>>,
     /// Two-step login code, and the method it belongs to.
     pub code: Option<String>,
     pub method: Option<u8>,

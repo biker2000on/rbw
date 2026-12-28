@@ -285,6 +285,11 @@ enum Opt {
     )]
     Open,
 
+    #[command(
+        about = "Print the vault's own key, given {password} on standard input. `open` takes it instead of the password"
+    )]
+    Key,
+
     #[command(name = "keep-open", about = "Restart the lock timer")]
     KeepOpen,
 
@@ -333,6 +338,7 @@ impl Opt {
             Self::Apply => "apply".to_string(),
             Self::File => "file".to_string(),
             Self::Open => "open".to_string(),
+            Self::Key => "key".to_string(),
             Self::KeepOpen => "keep-open".to_string(),
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
@@ -538,6 +544,7 @@ fn main() {
         Opt::Apply => vault::apply(),
         Opt::File => vault::file(),
         Opt::Open => vault::open(),
+        Opt::Key => vault::key(),
         Opt::KeepOpen => vault::keep_open(),
         Opt::Lock => commands::lock(),
         Opt::Purge => commands::purge(),

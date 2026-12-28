@@ -112,10 +112,20 @@ pub fn unlock<S: std::hash::BuildHasher>(
         Err(e) => return Err(e),
     };
 
+    let org_keys = with_key(&key, protected_private_key, protected_org_keys)?;
+    Ok((key, org_keys))
+}
+
+/// Opens everything that the vault's own key protects. A wrong key is an error.
+pub fn with_key<S: std::hash::BuildHasher>(
+    key: &crate::locked::Keys,
+    protected_private_key: &str,
+    protected_org_keys: &std::collections::HashMap<String, String, S>,
+) -> Result<std::collections::HashMap<String, crate::locked::Keys>> {
     let protected_private_key =
         crate::cipherstring::CipherString::new(protected_private_key)?;
     let private_key =
-        match protected_private_key.decrypt_locked_symmetric(&key) {
+        match protected_private_key.decrypt_locked_symmetric(key) {
             Ok(private_key) => crate::locked::PrivateKey::new(private_key),
             Err(e) => return Err(e),
         };
@@ -132,7 +142,7 @@ pub fn unlock<S: std::hash::BuildHasher>(
         org_keys.insert(org_id.clone(), org_key);
     }
 
-    Ok((key, org_keys))
+    Ok(org_keys)
 }
 
 pub async fn sync(

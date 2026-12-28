@@ -11,6 +11,8 @@ A port of [rbw](https://github.com/doy/rbw) 1.15.0 to Windows, with extra comman
 
 New commands: `folders`, `folder add|rename|remove`, `move`, `collections`. For programs: `vault` (whole vault as JSON), `apply` (a list of changes, see `src/vault.rs`), `export` (whole items by id, passkeys included), `file` (save, add or remove an attached file), `open` (unlock from standard input) and `keep-open`.
 
+`key` prints the vault's own key when given the master password, and `open` takes `{key}` instead of a password on a computer that is already signed in. `apply` has `archive` and `unarchive`.
+
 `vault` also lists Sends with their links, and `apply` can add, change and remove them, and import many items at once. `export` takes `{ids, password, skip}` as well as a list: with the master password it includes items that ask for it again.
 Needs mio 1.2.4 or newer: older versions corrupt memory when pipe clients come and go quickly, which crashed the agent.
 The Unix side of the changed files has not been compiled since the port.

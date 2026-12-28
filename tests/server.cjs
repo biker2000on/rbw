@@ -76,7 +76,7 @@ const srv = http.createServer((q, r) => { const parts = []; q.on('data', (d) => 
   if (p === '/api/ciphers/create') { const e = stop() ? 'no more room' : bad(body.cipher) || (!body.collectionIds.length && 'no collection'); if (e) return send(400, { message: e }); const x = store({ ...item('x', o), id: c.randomUUID() }, body.cipher); x.collectionIds = body.collectionIds; ciphers.push(x); return send(200, x) }
   if (p === '/api/ciphers' && q.method === 'DELETE') { for (const id of body.ids) if (id !== state.stuck) ciphers.splice(ciphers.findIndex((x) => x.id === id), 1); return send(200, {}) }
   if ((m = p.match(/^\/api\/ciphers\/([^/]+)\/share$/))) { const x = ciphers.find((x) => x.id === m[1]), e = bad(body.cipher, x) || (x.organizationId && 'not yours'); if (e) return send(400, { message: e }); store(x, body.cipher); x.collectionIds = body.collectionIds; return send(200, x) }
-  if ((m = p.match(/^\/api\/ciphers\/([^/]+)$/)) && q.method === 'PUT' && !['move', 'delete', 'restore'].includes(m[1])) { const x = ciphers.find((x) => x.id === m[1]), e = bad(body, x) || ((body.organizationId ?? null) !== x.organizationId && 'Organization mismatch.'); if (e) return send(400, { message: e }); return send(200, store(x, body)) }
+  if ((m = p.match(/^\/api\/ciphers\/([^/]+)$/)) && q.method === 'PUT' && !['move', 'delete', 'restore', 'archive', 'unarchive'].includes(m[1])) { const x = ciphers.find((x) => x.id === m[1]), e = bad(body, x) || ((body.organizationId ?? null) !== x.organizationId && 'Organization mismatch.'); if (e) return send(400, { message: e }); return send(200, store(x, body)) }
   if (p.startsWith('/api/ciphers/') && q.method === 'DELETE') { ciphers.splice(ciphers.findIndex((x) => p.endsWith(x.id)), 1); return send(200, {}) }
   if ((m = p.match(/^\/api\/organizations\/org1\/collections(?:\/([^/]+))?(\/details)?$/))) {
     const n = collections.findIndex((x) => x.id === m[1]), x = collections[n]
@@ -88,6 +88,7 @@ const srv = http.createServer((q, r) => { const parts = []; q.on('data', (d) => 
   }
   if (p === '/api/ciphers/move') return each((x) => (x.folderId = body.folderId))
   if (p === '/api/ciphers/delete') return each((x) => (x.deletedDate = day))
+  if (p === '/api/ciphers/archive' || p === '/api/ciphers/unarchive') { if (!state.premium && p.endsWith('/archive')) return send(400, { message: 'Archiving items requires a Premium membership.' }); return each((x) => (x.archivedDate = p.endsWith('/unarchive') ? null : day)) }
   if (p === '/api/ciphers/restore') return each((x) => (x.deletedDate = null))
   if (p.endsWith('/partial')) { const x = ciphers.find((x) => p.includes(x.id)); x.favorite = body.favorite; x.folderId = body.folderId; return send(200, x) }
   if (p === '/api/ciphers/bulk-collections') { for (const x of ciphers) if (body.cipherIds.includes(x.id)) x.collectionIds = body.removeCollections ? x.collectionIds.filter((c) => !body.collectionIds.includes(c)) : [...x.collectionIds, ...body.collectionIds]; return send(200, {}) }
