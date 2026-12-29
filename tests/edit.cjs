@@ -29,6 +29,13 @@ srv.listen(0, '127.0.0.1', async () => {
       await good({ op: 'passkey', id: x.id, revision: x.revisionDate, set, username: 'ignored' }); let k = open(get('Item 0')).login; eq([k.fido2Credentials.length, k.fido2Credentials[0].keyValue, k.username, k.password, /^20/.test(k.fido2Credentials[0].creationDate)], [1, 'NEWKEY', 'user0', 'pw-0-é', true])
       await good({ op: 'passkey', id: x.id, revision: get('Item 0').revisionDate, index: 0, set: { counter: '7' } }); k = open(get('Item 0')).login.fido2Credentials[0]; eq([k.counter, k.keyValue, k.rpId], ['7', 'NEWKEY', 'site0.example'])
     })
+    await t('removes one passkey and nothing else, and not from an item that changed', async () => {
+      const x = get('Item 0'), was = open(x), set = { credentialId: 'second', keyType: 'public-key', keyAlgorithm: 'ECDSA', keyCurve: 'P-256', keyValue: 'SECOND', rpId: 'site0.example', userHandle: 'AQI', userName: 'kim', counter: '0', discoverable: 'true' }
+      await good({ op: 'passkey', id: x.id, revision: x.revisionDate, set }); const stale = await apply({ op: 'removePasskey', id: x.id, revision: '2001-01-01T00:00:00.000Z', index: 0 }); like(stale.error, /changed somewhere else/); eq(open(get('Item 0')).login.fido2Credentials.length, 2)
+      await good({ op: 'removePasskey', id: x.id, revision: get('Item 0').revisionDate, index: 0 }); let k = open(get('Item 0')).login; eq([k.fido2Credentials.map((c) => c.keyValue), k.username, k.password], [['SECOND'], was.login.username, was.login.password])
+      await good({ op: 'removePasskey', id: x.id, revision: get('Item 0').revisionDate, index: 0 }); eq(!!get('Item 0').login.fido2Credentials, false)
+      await good({ op: 'passkey', id: x.id, revision: get('Item 0').revisionDate, set: { ...set, credentialId: 'new-cred', keyValue: 'NEWKEY', userName: 'sam', counter: '7' } })
+    })
     await t('replace: takes over the contents, keeps its place, files and older passwords', async () => {
       const a = get('Item 1'), x = get('Item keyed'), src = JSON.parse(await must(['export'], JSON.stringify([a.id])))[0], was = JSON.parse(JSON.stringify(x))
       const rich = JSON.parse(await must(['export'], JSON.stringify([x.id])))[0]

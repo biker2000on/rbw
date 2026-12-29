@@ -16,4 +16,4 @@ New commands: `folders`, `folder add|rename|remove`, `move`, `collections`. For 
 `vault` also lists Sends with their links, and `apply` can add, change and remove them, and import many items at once. `export` takes `{ids, password, skip}` as well as a list: with the master password it includes items that ask for it again.
 Needs mio 1.2.4 or newer: older versions corrupt memory when pipe clients come and go quickly, which crashed the agent.
 The Unix side of the changed files has not been compiled since the port.
-`vault` also says which passkeys an item holds (`passkeyList`, never the key), and `apply` has a `passkey` change that adds one or updates its counter. `replace` gives an item the contents of an exported one and keeps its place, files and history.
+`vault` also says which passkeys an item holds (`passkeyList`, never the key), and `apply` has a `passkey` change that adds one or updates its counter, and a `removePasskey` change that takes one out. `replace` gives an item the contents of an exported one and keeps its place, files and history.

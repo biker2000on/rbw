@@ -149,6 +149,8 @@ pub enum Op {
         /// Filled in only when the login has none.
         username: Option<String>,
     },
+    /// Takes the passkey at `index` out of a login. There is no way back.
+    RemovePasskey { id: String, revision: String, index: usize },
     /// Adds many personal items at once. `folder` counts into `folders`.
     Import { folders: Vec<NewFolder>, items: Vec<NewItem> },
     AddSend {

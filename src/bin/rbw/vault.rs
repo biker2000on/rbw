@@ -52,7 +52,7 @@ fn trim(i: &mut Value) {
     i.as_object_mut().map(|o| o.remove("attachments"));
     // Enough to tell which passkey is wanted. The key itself only comes out through `export`.
     let guarded = i["viewPassword"] == false || i["reprompt"].as_u64().unwrap_or(0) != 0;
-    let about = |k: &Value| Value::Object(["credentialId", "rpId", "rpName", "userHandle", "userName", "userDisplayName", "counter", "discoverable"].iter().map(|n| ((*n).to_string(), k[*n].clone())).collect());
+    let about = |k: &Value| Value::Object(["credentialId", "rpId", "rpName", "userHandle", "userName", "userDisplayName", "counter", "discoverable", "creationDate"].iter().map(|n| ((*n).to_string(), k[*n].clone())).collect());
     i["passkeyList"] = if guarded { json!([]) } else { list(&i["login"], "fido2Credentials").iter().map(about).collect() };
     if let Some(l) = i["login"].as_object_mut() {
         l.remove("fido2Credentials");
@@ -327,6 +327,18 @@ fn edit(e: &Edit, raw: &Value) -> anyhow::Result<()> {
 
 const PASSKEY: [&str; 12] = ["credentialId", "keyType", "keyAlgorithm", "keyCurve", "keyValue", "rpId", "rpName", "userHandle", "userName", "userDisplayName", "counter", "discoverable"];
 
+fn remove_passkey(id: &str, revision: &str, index: usize, raw: &Value) -> anyhow::Result<()> {
+    let old = whole(raw, id)?;
+    anyhow::ensure!(old["deletedDate"].is_null(), "this item is in the trash");
+    anyhow::ensure!(old["revisionDate"] == revision, "this item changed somewhere else in the meantime, so nothing was removed");
+    let mut all = list(&old["login"], "fido2Credentials").to_vec();
+    anyhow::ensure!(index < all.len(), "that passkey is no longer there");
+    all.remove(index);
+    let mut b = echo(old);
+    b["login"]["fido2Credentials"] = if all.is_empty() { Value::Null } else { json!(all) };
+    call("PUT", &format!("/ciphers/{id}"), &b).map(|_| ())
+}
+
 fn passkey(id: &str, revision: &str, index: Option<usize>, set: &std::collections::BTreeMap<String, String>, username: Option<&str>, raw: &Value) -> anyhow::Result<()> {
     let old = whole(raw, id)?;
     anyhow::ensure!(old["login"].is_object() && old["deletedDate"].is_null(), "a passkey can only be kept in a login that is not in the trash");
@@ -526,6 +538,7 @@ fn one(op: &Op, raw: &Value, made: &mut HashMap<String, String>) -> anyhow::Resu
         Op::Edit(e) => edit(e, raw),
         Op::Replace { id, revision, item } => replace(id, revision, item, raw),
         Op::Passkey { id, revision, index, set, username } => passkey(id, revision, *index, set, username.as_deref(), raw),
+        Op::RemovePasskey { id, revision, index } => remove_passkey(id, revision, *index, raw),
         Op::Share { ids, org, cols } => {
             anyhow::ensure!(!cols.is_empty(), "a shared item needs a collection");
             let cols: Vec<_> = cols.iter().map(|c| made.get(c).unwrap_or(c)).collect();
